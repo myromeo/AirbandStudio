@@ -15,7 +15,7 @@ import yaml
 from . import generator
 from .config import Config, default_config
 
-KEEP_VERSIONS = 50
+KEEP_VERSIONS = 5
 # libyaml when it is there: the pure Python parser is slow on a Pi.
 Loader: type[yaml.SafeLoader] = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
