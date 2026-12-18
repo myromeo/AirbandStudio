@@ -137,7 +137,11 @@
       {#each found as f (f.freq_hz)}
         <li>
           <label class="choice">
-            <input type="checkbox" bind:checked={chosen[f.freq_hz]} />
+            <input
+              type="checkbox"
+              aria-label={`Include ${f.label}`}
+              bind:checked={chosen[f.freq_hz]}
+            />
             <span class="dot" style:background={f.colour} aria-hidden="true"></span>
             <span class="name">{f.label}</span>
             <span class="muted freq">{(f.freq_hz / 1e6).toFixed(3)}</span>
@@ -226,10 +230,6 @@
     align-items: center;
     gap: 8px;
     min-height: 40px;
-    margin: 0;
-  }
-  .choice input {
-    width: auto;
     margin: 0;
   }
   .dot {

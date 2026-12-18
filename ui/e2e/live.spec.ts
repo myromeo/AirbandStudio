@@ -293,6 +293,7 @@ test('channels can be added from an airport', async ({ page }) => {
   // ATIS comes muted, and 8.33 kHz channel names are tuned on their real frequency.
   await expect(found.locator('li', { hasText: 'ATIS (Departure)' })).toContainText('121.933');
   await expect(found.locator('li', { hasText: 'ATIS (Departure)' })).toContainText('muted');
+  await page.locator('.picker').screenshot({ path: `${SHOTS}/airport-picker.png` });
   const before = await page.locator('details.channel').count();
   await page.getByRole('button', { name: /^Add \d+$/ }).click();
   await expect.poll(() => page.locator('details.channel').count()).toBeGreaterThan(before);

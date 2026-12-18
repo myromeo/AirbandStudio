@@ -152,7 +152,17 @@ select {
   width: 56px;
   padding: 3px;
 }
-input[type='checkbox'] {
+/* A plain checkbox is a tick box; one marked role="switch" is drawn as a switch. */
+input[type='checkbox']:not([role='switch']) {
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+input[role='switch'] {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
@@ -167,7 +177,7 @@ input[type='checkbox'] {
   cursor: pointer;
   transition: background 0.2s;
 }
-input[type='checkbox']::after {
+input[role='switch']::after {
   content: '';
   position: absolute;
   top: 2px;
@@ -179,10 +189,10 @@ input[type='checkbox']::after {
   box-shadow: 0 2px 6px rgb(0 0 0 / 0.25);
   transition: transform 0.2s;
 }
-input[type='checkbox']:checked {
+input[role='switch']:checked {
   background: var(--switch-on);
 }
-input[type='checkbox']:checked::after {
+input[role='switch']:checked::after {
   transform: translateX(20px);
 }
 input:disabled,
