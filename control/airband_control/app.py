@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from . import generator
+from .airports import Airports
 from .apply import Applier, restart_needed
 from .audio import RATE, AudioTaps
 from .autogain import SweepError
@@ -104,8 +105,10 @@ def create_app(
     icecast_url: str = "",
     serial: str = "",
     apply_timeout: float = 30.0,
+    airports_db: Path | None = None,
 ) -> FastAPI:
     store = Store(data_dir, run_dir)
+    airports = Airports(data_dir, airports_db)
     hub = Hub()
     taps = AudioTaps()
     engine = EngineLink(run_dir / "engine.sock", hub)
@@ -138,6 +141,7 @@ def create_app(
     app.state.hub, app.state.store = hub, store
     app.state.engine, app.state.controller = engine, controller
     app.state.applier = applier
+    app.state.airports = airports
     app.add_middleware(LimitBody)
 
     @app.middleware("http")
@@ -223,6 +227,31 @@ def create_app(
     @app.get("/api/preset")
     async def preset() -> list[dict[str, Any]]:
         return [c.model_dump() for c in default_config().devices[0].channels]
+
+    @app.get("/api/airports")
+    async def airport_status() -> dict[str, Any]:
+        return await asyncio.to_thread(airports.status)
+
+    @app.get("/api/airports/search")
+    async def airport_search(q: Annotated[str, Query(max_length=60)]) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(airports.search, q)
+
+    @app.get("/api/airports/{ident}")
+    async def airport_frequencies(ident: str) -> list[dict[str, Any]]:
+        found = await asyncio.to_thread(airports.frequencies, ident)
+        if found is None:
+            raise HTTPException(404, "No such airport")
+        return found
+
+    @app.post("/api/airports/refresh")
+    async def airport_refresh() -> dict[str, Any]:
+        try:
+            status = await airports.refresh()
+        except (OSError, ValueError, KeyError) as error:
+            # urllib's errors are OSErrors; a changed file layout shows as a missing column.
+            raise HTTPException(502, f"Could not update the airport list: {error}") from error
+        logging.getLogger("airband.audit").info("airports refreshed %s", status)
+        return status
 
     @app.get("/api/versions")
     async def versions() -> list[dict[str, Any]]:
@@ -593,6 +622,7 @@ def main() -> None:
         Path(ui) if ui else None,
         os.environ.get("AIRBAND_ICECAST", "http://127.0.0.1:8000"),
         os.environ.get("AIRBAND_SERIAL", ""),
+        airports_db=Path(os.environ.get("AIRBAND_AIRPORTS", "/app/airports.db")),
     )
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("AIRBAND_PORT", "8080")),
                 timeout_graceful_shutdown=3)  # fmt: skip

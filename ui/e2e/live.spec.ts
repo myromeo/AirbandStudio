@@ -279,6 +279,28 @@ test('the player keeps playing across screens and changes stream', async ({ page
   await expect.poll(playing).toBe(false);
 });
 
+test('channels can be added from an airport', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'Channels' }).click();
+  await expect(page.getByText(/airports from/)).toBeVisible();
+  await page.getByLabel('Airport').fill('LHR');
+  await page
+    .getByRole('list', { name: 'Airports found' })
+    .getByText('London Heathrow Airport')
+    .click();
+  const found = page.getByRole('list', { name: /Frequencies at London Heathrow/ });
+  await expect(found.getByText('Heathrow Tower', { exact: true })).toBeVisible();
+  // ATIS comes muted, and 8.33 kHz channel names are tuned on their real frequency.
+  await expect(found.locator('li', { hasText: 'ATIS (Departure)' })).toContainText('121.933');
+  await expect(found.locator('li', { hasText: 'ATIS (Departure)' })).toContainText('muted');
+  const before = await page.locator('details.channel').count();
+  await page.getByRole('button', { name: /^Add \d+$/ }).click();
+  await expect.poll(() => page.locator('details.channel').count()).toBeGreaterThan(before);
+  await expect(page.getByText('Restarts the receiver')).toBeVisible();
+  await page.getByRole('button', { name: 'Revert' }).click();
+  await expect(page.locator('details.channel')).toHaveCount(before);
+});
+
 for (const [name, scheme, width] of [
   ['live-light', 'light', 1000],
   ['live-dark', 'dark', 1000],

@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { get, send, type Channel, type Plan, type State, type Version } from './api';
   import { fromCsv, toCsv } from './csv';
+  import AirportPicker from './AirportPicker.svelte';
   import PlanView from './PlanView.svelte';
 
   let {
@@ -117,6 +118,14 @@
     });
   }
 
+  /** Channels from an airport, after the list or in place of it. A frequency already
+   *  in the list is not added twice. Nothing is saved until Save changes. */
+  function fromAirport(channels: Channel[], replace: boolean) {
+    const kept = replace ? [] : rows;
+    const fresh = channels.filter((c) => !kept.some((r) => r.freq_hz === c.freq_hz));
+    rows = [...kept, ...copy(fresh)];
+  }
+
   async function preset() {
     rows = copy(await get<Channel[]>('/api/preset'));
   }
@@ -138,6 +147,9 @@
 
 <div class="columns">
   <div>
+    <h2>Add from an airport</h2>
+    <AirportPicker {busy} onadd={fromAirport} />
+
     <h2>Channels</h2>
     {#each rows as row, i (row.id)}
       <details class="group channel">

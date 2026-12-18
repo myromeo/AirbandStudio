@@ -37,6 +37,13 @@ COPY control/pyproject.toml control/uv.lock ./
 RUN uv export --frozen --no-dev --no-emit-project -o requirements.txt \
     && uv venv /venv && uv pip install --python /venv/bin/python -r requirements.txt
 
+# Airport frequencies from OurAirports (public domain), fetched afresh by every build.
+FROM mirror.gcr.io/library/python:3.12-slim-trixie AS airports
+ADD https://davidmegginson.github.io/ourairports-data/airports.csv \
+    https://davidmegginson.github.io/ourairports-data/airport-frequencies.csv /csv/
+COPY control/airband_control/airports.py /airports.py
+RUN python /airports.py /csv /airports.db
+
 FROM mirror.gcr.io/library/python:3.12-slim-trixie AS app
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         icecast2 libconfig++11 libfftw3-single3 libmp3lame0 librtlsdr0 libshout3 tini \
@@ -45,6 +52,7 @@ COPY --from=engine /usr/local/bin/rtl_airband /usr/local/bin/rtl_airband
 COPY --from=deps /venv /venv
 COPY --from=ui /ui/build /app/ui
 COPY control/airband_control /app/airband_control
+COPY --from=airports /airports.db /app/airports.db
 COPY engine/supervise.sh /usr/local/bin/supervise
 COPY deploy/start.sh /usr/local/bin/start
 RUN chmod 0755 /usr/local/bin/supervise /usr/local/bin/start \
