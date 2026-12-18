@@ -24,6 +24,11 @@ Icecast. Open it in a browser on your phone or computer and listen.
 - **Automatic gain:** a gain sweep picks the best setting. An overload guard then
   lowers the gain if a strong signal starts to clip.
 - **Signal:** a waterfall across every channel and a 10-minute signal-to-noise chart.
+- **Airport search:** find an airport by code, name or city and add its tower,
+  ground, approach and other frequencies in one go. The list covers about 11,000
+  airports worldwide, from [OurAirports](https://ourairports.com/data/) (public
+  domain). It is bundled in the image, so search works offline, and **Refresh**
+  downloads the latest copy. Constant broadcasts such as ATIS are added muted.
 - **Channel editor:** colours, squelch, per-channel audio filter, and CSV import and
   export. It says whether a change applies live or needs a receiver restart. A
   restart that fails is rolled back.
@@ -65,7 +70,8 @@ volumes:
 
 Then open `http://<your-pi>:8080`.
 
-1. On **Channels**, replace the example channels with the frequencies used near you.
+1. On **Channels**, search for your nearest airport and add its frequencies (or
+   enter your own), replacing the example channels.
 2. On **Receiver**, turn on **Automatic** frequency correction. Better still, pick a
    station that transmits all the time (such as an ATIS) to measure against.
 3. Run a gain sweep at a quiet time, then choose **Automatic** gain.
@@ -111,5 +117,13 @@ Using and running it in more detail: [docs/RUNNING.md](docs/RUNNING.md).
 ## Licence
 
 GPL version 3, as RTLSDR-Airband is. See [LICENSE](LICENSE). The receiver patches are
-in [engine/patches](engine/patches). The project began as a fork of
-[sdr-enthusiasts/docker-rtlsdrairband](https://github.com/sdr-enthusiasts/docker-rtlsdrairband).
+in [engine/patches](engine/patches).
+
+## Acknowledgements
+
+- [sdr-enthusiasts/docker-rtlsdrairband](https://github.com/sdr-enthusiasts/docker-rtlsdrairband),
+  the original project this one began as a fork of.
+- [RTLSDR-Airband](https://github.com/rtl-airband/RTLSDR-Airband), the receiver at its
+  heart.
+- [OurAirports](https://ourairports.com/), for the public-domain airport and
+  frequency data.

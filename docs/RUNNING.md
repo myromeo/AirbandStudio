@@ -32,10 +32,17 @@ buffer `/audio/`.
 
 ## First steps
 
-1. **Channels:** replace the example channels with the frequencies used near you.
+1. **Channels:** under **Add from an airport**, search by code, name or city (for
+   example `LHR` or `Heathrow`), tick the frequencies you want, then **Add** them or
+   **Replace all channels**. Nothing changes until **Save changes**. The data comes
+   from OurAirports and is community-maintained, so check what you add. **Refresh**
+   downloads the latest copy into the `data` volume. You can also add channels by
+   hand or import a CSV.
+
    Channels close enough together are received at once; the rest are grouped into
-   tuner windows and scanned. The screen shows the windows, and whether a change
-   applies live or restarts the receiver.
+   tuner windows and scanned, so a large airport's full set can slow the scan. The
+   screen shows the windows, and whether a change applies live or restarts the
+   receiver.
 2. **Frequency correction** (Receiver screen): choose **Automatic**. It measures every
    clear transmission, so it needs some traffic. For a quicker, steadier result,
    choose one station under **Measure on**, ideally one that never stops, such as an
