@@ -1,0 +1,115 @@
+Subject: [PATCH] Optionally scale AM audio by the carrier
+
+Off by default, switched with set_audio while running, to compare by ear.
+---
+diff --git a/src/config.cpp b/src/config.cpp
+index ddba2d2..0f5f6c6 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -846,6 +846,7 @@ int parse_devices(libconfig::Setting& devs) {
+             dev->input->centerfreq = parse_anynum2int(devs[i]["centerfreq"]);
+         }  // centerfreq for R_SCAN will be set by parse_channels() after frequency list has been read
+ #ifdef NFM
++        dev->carrier_agc = devs[i].exists("am_carrier_normalise") && (bool)devs[i]["am_carrier_normalise"];
+         if (devs[i].exists("tau")) {
+             dev->alpha = ((int)devs[i]["tau"] == 0 ? 0.0f : exp(-1.0f / (WAVE_RATE * 1e-6 * (int)devs[i]["tau"])));
+         } else {
+diff --git a/src/control.cpp b/src/control.cpp
+index d41e205..b30ed93 100644
+--- a/src/control.cpp
++++ b/src/control.cpp
+@@ -332,6 +332,16 @@ static std::vector<string> collect_spectrum(void) {
+     return out;
+ }
+ 
++static json set_audio(const json& request) {
++    int index = 0;
++    device_t* dev = device_for(request, &index);
++    const bool carrier = request.at("carrier_normalise").get<bool>();
++    pthread_mutex_lock(&control_state_lock);
++    dev->carrier_agc = carrier;
++    pthread_mutex_unlock(&control_state_lock);
++    return json{{"carrier_normalise", carrier}};
++}
++
+ static string handle_line(const string& line, bool* reload) {
+     json id = nullptr;
+     json reply;
+@@ -355,6 +365,8 @@ static string handle_line(const string& line, bool* reload) {
+             result = set_channel(request);
+         } else if (cmd == "set_spectrum") {
+             result = set_spectrum(request);
++        } else if (cmd == "set_audio") {
++            result = set_audio(request);
+         } else if (cmd == "reload") {
+             *reload = true;
+             result = json::object();
+@@ -390,7 +402,8 @@ static json device_telemetry(int index) {
+                 {"buffer_overflows", overflows},
+                 {"usb_errors", input->control_error_count},
+                 {"scan_freq", nullptr},
+-                {"window", dev->active_window}};
++                {"window", dev->active_window},
++                {"carrier_normalise", dev->carrier_agc}};
+     if (stats.bytes > 0) {
+         out["clip_ratio"] = (double)stats.clipped / stats.bytes;
+         out["peak_dbfs"] = round_to(to_db(std::max(stats.peak, (uint32_t)1) / 255.0f), 0.1);
+@@ -512,7 +525,7 @@ static void* control_main(void*) {
+                 control_spectrum_on = false;
+                 fcntl(fd, F_SETFL, O_NONBLOCK);
+                 client.fd = fd;
+-                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows", "spectrum"}}};
++                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows", "spectrum", "audio"}}};
+                 client.out = hello.dump() + "\n";
+                 fds[1].revents = 0;
+             }
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index faa325d..c9699d1 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -632,6 +632,7 @@ void* demodulate(void* params) {
+                                     fparms->agcavgfast = fparms->agcavgfast * 0.9f + channel->wavein[k] * 0.1f;
+                                 }
+                             }
++                            fparms->carrier = fparms->agcavgfast;
+                         }
+                         // if squelch is just closing then fade out the prior samples of waveout
+                         else if (fparms->squelch.last_open_sample()) {
+@@ -655,6 +656,17 @@ void* demodulate(void* params) {
+                                 waveout *= 0.85f;
+                                 fparms->agcavgfast *= 1.15f;
+                             }
++                            // The carrier is what is left after about a tenth of a second of
++                            // averaging, so loudness follows the modulation depth alone.
++                            if (dev->carrier_agc) {
++                                if (fparms->carrier <= 0) {
++                                    fparms->carrier = fparms->agcavgfast;
++                                }
++                                if (channel->wavein[j] > fparms->squelch.squelch_level()) {
++                                    fparms->carrier = fparms->carrier * 0.999f + channel->wavein[j] * 0.001f;
++                                }
++                                waveout = 0.8f * (channel->wavein[j - AGC_EXTRA] - fparms->carrier) / fparms->carrier;
++                            }
+                         }
+ #ifdef NFM
+                         else if (fparms->modulation == MOD_NFM) {
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 4556e75..3de8bce 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -264,6 +264,7 @@ struct freq_t {
+     size_t split_tx_dropped_count;  // transmissions dropped for being shorter than split_tx_drop_shorter_than
+     bool muted;                     // silences the audio; the channel is still measured
+     float squelch_snr_db;           // as set by config or the control socket
++    float carrier;                  // slow average of the envelope, for carrier_agc
+ };
+ struct channel_t {
+     float wavein[WAVE_LEN];      // FFT output waveform
+@@ -327,6 +328,7 @@ struct device_t {
+     float* spectrum;  // summed bin power for the control socket, NULL without it
+     int spectrum_count;
+     int spectrum_skip;
++    bool carrier_agc;  // scale AM audio by the carrier instead of by the recent audio level
+ };
+ 
+ struct mixinput_t {

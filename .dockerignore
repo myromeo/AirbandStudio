@@ -1,0 +1,9 @@
+.git
+docs
+**/node_modules
+**/__pycache__
+**/.venv
+ui/build
+ui/.svelte-kit
+ui/test-results
+engine-sim

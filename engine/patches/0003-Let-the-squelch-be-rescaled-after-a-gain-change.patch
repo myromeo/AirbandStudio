@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: myromeo <60740643+myromeo@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:10:16 +0000
+Subject: [PATCH] Let the squelch be rescaled after a gain change
+
+---
+ src/squelch.cpp      | 19 +++++++++++++++++++
+ src/squelch.h        |  5 +++++
+ src/test_squelch.cpp | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 55 insertions(+)
+
+diff --git a/src/squelch.cpp b/src/squelch.cpp
+index dd667ef..bee3142 100644
+--- a/src/squelch.cpp
++++ b/src/squelch.cpp
+@@ -115,6 +115,25 @@ void Squelch::set_ctcss_freq(const float& ctcss_freq, const float& sample_rate)
+     ctcss_slow_ = CTCSS(ctcss_freq, sample_rate, sample_rate * 0.4);
+ }
+ 
++void Squelch::rescale(const float& ratio) {
++    noise_floor_ *= ratio;
++    pre_filter_.full_ *= ratio;
++    pre_filter_.capped_ *= ratio;
++    post_filter_.full_ *= ratio;
++    post_filter_.capped_ *= ratio;
++    for (int i = 0; i < buffer_size_; i++) {
++        buffer_[i] *= ratio;
++    }
++    calculate_moving_avg_cap();
++    squelch_level_ = 0.0f;
++}
++
++void Squelch::set_noise_floor(const float& level) {
++    noise_floor_ = level;
++    calculate_moving_avg_cap();
++    squelch_level_ = 0.0f;
++}
++
+ bool Squelch::is_open(void) const {
+     // if current state is OPEN or CLOSING then decide based on CTCSS (if enabled)
+     if (current_state_ == OPEN || current_state_ == CLOSING) {
+diff --git a/src/squelch.h b/src/squelch.h
+index ce1c69c..b8cda42 100644
+--- a/src/squelch.h
++++ b/src/squelch.h
+@@ -74,6 +74,11 @@ class Squelch {
+     void set_squelch_snr_threshold(const float& db);
+     void set_ctcss_freq(const float& ctcss_freq, const float& sample_rate);
+ 
++    // The noise floor falls quickly but rises very slowly, so after a receiver gain change the
++    // levels have to be moved rather than re-learned. rescale() multiplies every tracked level.
++    void rescale(const float& ratio);
++    void set_noise_floor(const float& level);
++
+     void process_raw_sample(const float& sample);
+     void process_filtered_sample(const float& sample);
+     void process_audio_sample(const float& sample);
+diff --git a/src/test_squelch.cpp b/src/test_squelch.cpp
+index 5bfe241..e0b8aaf 100644
+--- a/src/test_squelch.cpp
++++ b/src/test_squelch.cpp
+@@ -279,3 +279,34 @@ TEST_F(SquelchTest, close_ctcss) {
+     EXPECT_EQ(squelch.ctcss_count(), 0);
+     EXPECT_GT(squelch.no_ctcss_count(), 0);
+ }
++
++static void feed(Squelch& squelch, float level, int samples) {
++    for (int i = 0; i < samples; i++) {
++        squelch.process_raw_sample(level);
++    }
++}
++
++TEST_F(SquelchTest, noise_floor_rises_slowly_on_its_own) {
++    Squelch squelch;
++    feed(squelch, 0.5f, 8000 * 30);
++    const float before = squelch.noise_level();
++    feed(squelch, 2.0f, 8000 * 3);
++    EXPECT_LT(squelch.noise_level(), before * 1.1f);
++}
++
++TEST_F(SquelchTest, rescale_follows_a_gain_step) {
++    Squelch squelch;
++    feed(squelch, 0.5f, 8000 * 30);
++    const float before = squelch.noise_level();
++    squelch.rescale(4.0f);
++    feed(squelch, 2.0f, 8000 * 3);
++    EXPECT_FALSE(squelch.is_open());
++    EXPECT_NEAR(squelch.noise_level(), before * 4.0f, before * 0.2f);
++}
++
++TEST_F(SquelchTest, set_noise_floor_updates_the_threshold) {
++    Squelch squelch;
++    feed(squelch, 0.5f, 8000 * 30);
++    squelch.set_noise_floor(2.0f);
++    EXPECT_GT(squelch.squelch_level(), 4.0f);
++}
+-- 
+2.54.0 (Apple Git-157)
+

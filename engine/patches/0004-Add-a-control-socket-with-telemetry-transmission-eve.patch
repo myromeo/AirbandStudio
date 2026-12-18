@@ -1,0 +1,854 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: myromeo <60740643+myromeo@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:12:24 +0000
+Subject: [PATCH] Add a control socket with telemetry, transmission events and
+ mute
+
+---
+ src/CMakeLists.txt  |   7 +
+ src/config.cpp      |  16 ++
+ src/control.cpp     | 563 ++++++++++++++++++++++++++++++++++++++++++++
+ src/control.h       |  45 ++++
+ src/rtl_airband.cpp |  26 +-
+ src/rtl_airband.h   |  13 +
+ 6 files changed, 668 insertions(+), 2 deletions(-)
+ create mode 100644 src/control.cpp
+ create mode 100644 src/control.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a6f5f0b..1692f0f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -53,6 +53,12 @@ list(APPEND rtl_airband_extra_libs ${CONFIG_LIBRARIES})
+ list(APPEND rtl_airband_include_dirs ${CONFIG_INCLUDE_DIRS})
+ list(APPEND link_dirs ${CONFIG_LIBRARY_DIRS})
+ 
++find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp)
++if(NOT NLOHMANN_JSON_INCLUDE_DIR)
++	message(FATAL_ERROR "nlohmann/json.hpp not found (Debian: nlohmann-json3-dev)")
++endif()
++list(APPEND rtl_airband_include_dirs ${NLOHMANN_JSON_INCLUDE_DIR})
++
+ # Can't use pkg_check_modules here, as some distros do not install lame.pc file
+ find_package(Lame REQUIRED)
+ list(APPEND rtl_airband_extra_libs ${LAME_LIBRARIES})
+@@ -273,6 +279,7 @@ add_library (rtl_airband_base OBJECT
+ 	mixer.cpp
+ 	output.cpp
+ 	rtl_airband.cpp
++	control.cpp
+ 	squelch.cpp
+ 	ctcss.cpp
+ 	util.cpp
+diff --git a/src/config.cpp b/src/config.cpp
+index d8e26f1..a39e21d 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -313,6 +313,8 @@ static struct freq_t* mk_freqlist(int n) {
+         fl[i].active_counter = 0;
+         fl[i].modulation = MOD_AM;
+         fl[i].split_tx_dropped_count = 0;
++        fl[i].muted = false;
++        fl[i].squelch_snr_db = 9.54f;
+     }
+     return fl;
+ }
+@@ -384,6 +386,8 @@ static int parse_channels(libconfig::Setting& chans, device_t* dev, int i) {
+                 }
+         }
+         channel->afc = chans[j].exists("afc") ? (unsigned char)(unsigned int)chans[j]["afc"] : 0;
++        channel->device_index = (int)(dev - devices);
++        channel->live = true;
+         if (dev->mode == R_MULTICHANNEL) {
+             channel->freqlist = mk_freqlist(1);
+             channel->freqlist[0].frequency = parse_anynum2int(chans[j]["freq"]);
+@@ -526,6 +530,7 @@ static int parse_channels(libconfig::Setting& chans, device_t* dev, int i) {
+                         error();
+                     } else {
+                         channel->freqlist[f].squelch.set_squelch_snr_threshold(snr);
++                        channel->freqlist[f].squelch_snr_db = snr;
+                     }
+                 }
+             } else if (libconfig::Setting::TypeFloat == chans[j]["squelch_snr_threshold"].getType() || libconfig::Setting::TypeInt == chans[j]["squelch_snr_threshold"].getType()) {
+@@ -541,12 +546,23 @@ static int parse_channels(libconfig::Setting& chans, device_t* dev, int i) {
+ 
+                 for (int f = 0; f < channel->freq_count; f++) {
+                     channel->freqlist[f].squelch.set_squelch_snr_threshold(snr);
++                    channel->freqlist[f].squelch_snr_db = snr;
+                 }
+             } else {
+                 cerr << "Invalid value for squelch_snr_threshold (should be float, int, or list of int/float - use parentheses)\n";
+                 error();
+             }
+         }
++        if (chans[j].exists("mute")) {
++            const bool per_frequency = libconfig::Setting::TypeList == chans[j]["mute"].getType();
++            if (per_frequency && chans[j]["mute"].getLength() < channel->freq_count) {
++                cerr << "Configuration error: devices.[" << i << "] channels.[" << j << "]: mute list is shorter than freqs\n";
++                error();
++            }
++            for (int f = 0; f < channel->freq_count; f++) {
++                channel->freqlist[f].muted = per_frequency ? (bool)chans[j]["mute"][f] : (bool)chans[j]["mute"];
++            }
++        }
+         if (chans[j].exists("notch")) {
+             static const float default_q = 10.0;
+ 
+diff --git a/src/control.cpp b/src/control.cpp
+new file mode 100644
+index 0000000..1e41ce1
+--- /dev/null
++++ b/src/control.cpp
+@@ -0,0 +1,563 @@
++/*
++ * control.cpp
++ * Runtime control and telemetry over a Unix socket, as newline delimited JSON.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "control.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <syslog.h>
++#include <unistd.h>
++#include <algorithm>
++#include <nlohmann/json.hpp>
++#include <string>
++
++#include "rtl_airband.h"
++
++using nlohmann::json;
++using std::string;
++
++pthread_mutex_t control_state_lock = PTHREAD_MUTEX_INITIALIZER;
++char* control_socket_path = NULL;
++volatile int control_exit_code = 0;
++
++static const double TELEMETRY_INTERVAL = 0.5;
++static const double RESEED_DELAY = 1.0;
++static const float DEFAULT_SQUELCH_SNR_DB = 9.54f;
++static const size_t MAX_LINE = 64 * 1024;
++static const size_t MAX_PENDING_EVENTS = 256;
++// For Rayleigh distributed noise the mean is this multiple of the 25th percentile.
++static const float MEAN_OVER_Q25 = 1.652f;
++
++static pthread_t control_thread;
++static bool control_running = false;
++static volatile int control_quit = 0;
++static int listen_fd = -1;
++static std::vector<json> pending_events;
++static std::vector<double> reseed_at;  // per device, guarded by control_state_lock
++static unsigned long telemetry_seq = 0;
++
++static double now_seconds(void) {
++    struct timeval tv;
++    gettimeofday(&tv, NULL);
++    return tv.tv_sec + tv.tv_usec / 1e6;
++}
++
++static double round_to(double value, double step) {
++    return round(value / step) * step;
++}
++
++static double to_db(float ratio) {
++    return 20.0 * log10(ratio);
++}
++
++void control_sample(channel_t* channel, freq_t* fparms, float level) {
++    probe_t* probe = channel->probe;
++    if (probe == NULL) {
++        return;
++    }
++    if ((probe->count++ & 7) == 0 && probe->levels.size() < probe->levels.capacity()) {
++        probe->levels.push_back(level);
++    }
++    const float signal = fparms->squelch.signal_level();
++    probe->signal_max = std::max(probe->signal_max, signal);
++
++    const bool open = fparms->squelch.is_open();
++    if (open) {
++        const float noise = probe->noise_level > 0 ? probe->noise_level : fparms->squelch.noise_level();
++        probe->peak_ratio = std::max(probe->peak_ratio, signal / noise);
++    }
++    if (open == probe->was_open) {
++        return;
++    }
++    probe->was_open = open;
++    const double now = now_seconds();
++    const int device = (int)(channel->device_index);
++    if (open) {
++        probe->opened_at = now;
++        probe->freq = fparms->frequency;
++    }
++    json event = {{"type", "tx"}, {"event", open ? "open" : "close"}, {"ts", now}, {"dev", device}, {"freq", probe->freq}};
++    if (!open) {
++        event["duration_s"] = round_to(now - probe->opened_at, 0.01);
++        event["peak_snr_db"] = round_to(probe->peak_ratio > 0 ? to_db(probe->peak_ratio) : 0, 0.1);
++        probe->peak_ratio = 0;
++    }
++    if (pending_events.size() < MAX_PENDING_EVENTS) {
++        pending_events.push_back(event);
++    }
++}
++
++/* ---- replies and telemetry ---- */
++
++struct command_error {
++    const char* code;
++    string message;
++};
++
++static const char* mode_name(gain_modes mode) {
++    return mode == GAIN_TUNER_AGC ? "tuner_agc" : mode == GAIN_RTL_AGC ? "rtl_agc" : "manual";
++}
++
++static json gain_value(const input_t* input) {
++    if (input->gain_mode == GAIN_TUNER_AGC) {
++        return nullptr;  // the tuner's own loop sets the gain
++    }
++    return input->gain / 10.0;
++}
++
++static device_t* device_for(const json& request, int* index) {
++    const int dev = request.value("dev", 0);
++    if (dev < 0 || dev >= device_count) {
++        throw command_error{"unknown_device", "no such device"};
++    }
++    if (index != NULL) {
++        *index = dev;
++    }
++    return devices + dev;
++}
++
++static int number_in(const json& request, const char* key, double low, double high, double scale) {
++    if (!request.contains(key) || !request[key].is_number()) {
++        throw command_error{"bad_request", string(key) + " must be a number"};
++    }
++    const double value = request[key].get<double>();
++    if (!(value >= low && value <= high)) {
++        throw command_error{"out_of_range", string(key) + " is out of range"};
++    }
++    return (int)lround(value * scale);
++}
++
++static json get_state(void) {
++    json device_list = json::array(), channel_list = json::array();
++    for (int i = 0; i < device_count; i++) {
++        device_t* dev = devices + i;
++        const input_t* input = dev->input;
++        json windows = json::array();
++        for (int w = 0; w < dev->window_count; w++) {
++            windows.push_back(dev->window_centres[w]);
++        }
++        device_list.push_back({{"dev", i},
++                               {"sample_rate", input->sample_rate},
++                               {"fft_size", fft_size},
++                               {"centre_freq", input->centerfreq},
++                               {"gain_mode", mode_name(input->gain_mode)},
++                               {"gain_db", gain_value(input)},
++                               {"ppm", input->correction},
++                               {"mode", dev->mode == R_SCAN ? "scan" : "multichannel"},
++                               {"windows", windows}});
++        pthread_mutex_lock(&control_state_lock);
++        for (int j = 0; j < dev->channel_count; j++) {
++            channel_t* channel = dev->channels + j;
++            for (int k = 0; k < channel->freq_count; k++) {
++                freq_t* f = channel->freqlist + k;
++                channel_list.push_back({{"dev", i}, {"freq", f->frequency}, {"window", channel->window}, {"mute", f->muted}, {"squelch_snr_threshold_db", f->squelch_snr_db}});
++            }
++        }
++        pthread_mutex_unlock(&control_state_lock);
++    }
++    return {{"devices", device_list}, {"channels", channel_list}};
++}
++
++// Moves every squelch to the new noise level at once, and re-measures it shortly after.
++static void follow_gain_change(int index, float ratio) {
++    device_t* dev = devices + index;
++    pthread_mutex_lock(&control_state_lock);
++    for (int j = 0; j < dev->channel_count; j++) {
++        channel_t* channel = dev->channels + j;
++        for (int k = 0; k < channel->freq_count; k++) {
++            channel->freqlist[k].squelch.rescale(ratio);
++        }
++        if (channel->probe != NULL) {
++            channel->probe->levels.clear();
++            channel->probe->noise_level *= ratio;
++        }
++    }
++    reseed_at[index] = now_seconds() + RESEED_DELAY;
++    pthread_mutex_unlock(&control_state_lock);
++}
++
++static json set_gain(const json& request) {
++    int index = 0;
++    device_t* dev = device_for(request, &index);
++    input_t* input = dev->input;
++    const string mode_text = request.value("mode", "");
++    gain_modes mode;
++    int wanted = input->gain;
++    if (mode_text == "manual") {
++        mode = GAIN_MANUAL;
++        wanted = number_in(request, "gain_db", 0, 60, 10);
++    } else if (mode_text == "tuner_agc") {
++        mode = GAIN_TUNER_AGC;
++    } else if (mode_text == "rtl_agc") {
++        mode = GAIN_RTL_AGC;
++    } else {
++        throw command_error{"bad_request", "unknown mode"};
++    }
++    const bool was_manual = input->gain_mode != GAIN_TUNER_AGC;
++    const int before = input->gain;
++    const int applied = input_set_gain(input, mode, wanted);
++    if (applied < 0) {
++        throw command_error{input->set_gain == NULL ? "unsupported" : "device_error", "could not set gain"};
++    }
++    const bool nominal = was_manual && mode != GAIN_TUNER_AGC;
++    follow_gain_change(index, nominal ? powf(10.0f, (applied - before) / 200.0f) : 1.0f);
++    log(LOG_INFO, "Device #%d: gain %s %.1f dB\n", index, mode_name(mode), applied / 10.0);
++    return {{"mode", mode_name(mode)}, {"gain_db", gain_value(input)}};
++}
++
++static json set_correction(const json& request) {
++    device_t* dev = device_for(request, NULL);
++    const int ppm = number_in(request, "ppm", -200, 200, 1);
++    if (input_set_correction(dev->input, ppm) != 0) {
++        throw command_error{dev->input->set_correction == NULL ? "unsupported" : "device_error", "could not set correction"};
++    }
++    return {{"ppm", ppm}};
++}
++
++static json list_gains(const json& request) {
++    input_t* input = device_for(request, NULL)->input;
++    int gains[64];
++    const int count = input->list_gains == NULL ? -1 : input->list_gains(input, gains, 64);
++    if (count < 0) {
++        throw command_error{"unsupported", "this input has no gain list"};
++    }
++    json out = json::array();
++    for (int i = 0; i < count; i++) {
++        out.push_back(gains[i] / 10.0);
++    }
++    return {{"gains_db", out}};
++}
++
++static json set_channel(const json& request) {
++    int index = 0;
++    device_t* dev = device_for(request, &index);
++    const int freq = number_in(request, "freq", 0, 2e9, 1);
++    const bool has_mute = request.contains("mute");
++    const bool has_squelch = request.contains("squelch_snr_threshold_db");
++    if (has_mute && !request["mute"].is_boolean()) {
++        throw command_error{"bad_request", "mute must be true or false"};
++    }
++    float snr = DEFAULT_SQUELCH_SNR_DB;
++    if (has_squelch && !request["squelch_snr_threshold_db"].is_null()) {
++        snr = (float)number_in(request, "squelch_snr_threshold_db", 0, 60, 100) / 100.0f;
++    }
++    json result;
++    pthread_mutex_lock(&control_state_lock);
++    for (int j = 0; j < dev->channel_count; j++) {
++        channel_t* channel = dev->channels + j;
++        for (int k = 0; k < channel->freq_count; k++) {
++            freq_t* f = channel->freqlist + k;
++            if (f->frequency != freq) {
++                continue;
++            }
++            if (has_mute) {
++                f->muted = request["mute"].get<bool>();
++            }
++            if (has_squelch) {
++                f->squelch_snr_db = snr;
++                f->squelch.set_squelch_snr_threshold(snr);
++            }
++            result = {{"mute", f->muted}, {"squelch_snr_threshold_db", f->squelch_snr_db}};
++        }
++    }
++    pthread_mutex_unlock(&control_state_lock);
++    if (result.is_null()) {
++        throw command_error{"unknown_channel", "no such channel"};
++    }
++    return result;
++}
++
++static string handle_line(const string& line, bool* reload) {
++    json id = nullptr;
++    json reply;
++    try {
++        const json request = json::parse(line);
++        if (!request.is_object()) {
++            throw command_error{"bad_request", "expected an object"};
++        }
++        id = request.value("id", json(nullptr));
++        const string cmd = request.value("cmd", "");
++        json result;
++        if (cmd == "get_state") {
++            result = get_state();
++        } else if (cmd == "list_gains") {
++            result = list_gains(request);
++        } else if (cmd == "set_gain") {
++            result = set_gain(request);
++        } else if (cmd == "set_correction") {
++            result = set_correction(request);
++        } else if (cmd == "set_channel") {
++            result = set_channel(request);
++        } else if (cmd == "reload") {
++            *reload = true;
++            result = json::object();
++        } else {
++            throw command_error{"unknown_command", "unknown command"};
++        }
++        reply = {{"type", "reply"}, {"id", id}, {"ok", true}, {"result", result}};
++    } catch (const command_error& e) {
++        reply = {{"type", "reply"}, {"id", id}, {"ok", false}, {"error", {{"code", e.code}, {"message", e.message}}}};
++    } catch (const json::exception&) {
++        reply = {{"type", "reply"}, {"id", id}, {"ok", false}, {"error", {{"code", "bad_request"}, {"message", "not valid JSON for this command"}}}};
++    }
++    return reply.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
++}
++
++static json device_telemetry(int index) {
++    device_t* dev = devices + index;
++    input_t* input = dev->input;
++    raw_stats_t stats;
++    pthread_mutex_lock(&input->buffer_lock);
++    stats = input->raw_stats;
++    input->raw_stats = raw_stats_t();
++    const size_t overflows = input->overflow_count;
++    pthread_mutex_unlock(&input->buffer_lock);
++
++    json out = {{"dev", index},
++                {"tuner_gain_db", gain_value(input)},
++                {"gain_mode", mode_name(input->gain_mode)},
++                {"ppm", input->correction},
++                {"clip_ratio", nullptr},
++                {"peak_dbfs", nullptr},
++                {"rms_dbfs", nullptr},
++                {"buffer_overflows", overflows},
++                {"usb_errors", input->control_error_count},
++                {"scan_freq", nullptr},
++                {"window", dev->active_window}};
++    if (stats.bytes > 0) {
++        out["clip_ratio"] = (double)stats.clipped / stats.bytes;
++        out["peak_dbfs"] = round_to(to_db(std::max(stats.peak, (uint32_t)1) / 255.0f), 0.1);
++        out["rms_dbfs"] = round_to(10.0 * log10((double)std::max(stats.sum_squares, (uint64_t)1) / stats.bytes / (255.0 * 255.0)), 0.1);
++    }
++    if (dev->mode == R_SCAN) {
++        out["scan_freq"] = dev->channels[0].freqlist[dev->channels[0].freq_idx].frequency;
++    }
++    return out;
++}
++
++// Caller holds control_state_lock.
++static json channel_telemetry(int index, channel_t* channel, double now) {
++    probe_t* probe = channel->probe;
++    freq_t* f = channel->freqlist + channel->freq_idx;
++
++    if (!probe->levels.empty()) {
++        std::vector<float>::iterator q25 = probe->levels.begin() + probe->levels.size() / 4;
++        std::nth_element(probe->levels.begin(), q25, probe->levels.end());
++        const float estimate = MEAN_OVER_Q25 * *q25;
++        probe->noise_level = estimate;
++        probe->last_active = now;
++        if (reseed_at[index] > 0 && now >= reseed_at[index] && !f->squelch.is_open() && estimate > 0) {
++            f->squelch.set_noise_floor(estimate);
++        }
++    }
++    probe->levels.clear();
++
++    const float noise = probe->noise_level > 0 ? probe->noise_level : f->squelch.noise_level();
++    const float signal = f->squelch.signal_level();
++    const double noise_dbfs = level_to_dBFS(noise);
++    const double signal_dbfs = level_to_dBFS(signal);
++    json out = {{"dev", index},
++                {"freq", f->frequency},
++                {"active", channel->live},
++                {"age_s", round_to(probe->last_active > 0 ? now - probe->last_active : 0, 0.1)},
++                {"noise_dbfs", round_to(noise_dbfs, 0.01)},
++                {"signal_dbfs", round_to(signal_dbfs, 0.01)},
++                {"signal_max_dbfs", round_to(level_to_dBFS(probe->signal_max > 0 ? probe->signal_max : signal), 0.01)},
++                {"snr_db", round_to(signal_dbfs - noise_dbfs, 0.01)},
++                {"squelch_open", channel->live && f->squelch.is_open()},
++                {"squelch_threshold_dbfs", round_to(level_to_dBFS(f->squelch.squelch_level()), 0.01)}};
++    probe->signal_max = 0;
++    return out;
++}
++
++static std::vector<string> collect_messages(void) {
++    std::vector<string> out;
++    const double now = now_seconds();
++    json device_list = json::array(), channel_list = json::array();
++    for (int i = 0; i < device_count; i++) {
++        device_list.push_back(device_telemetry(i));
++    }
++    pthread_mutex_lock(&control_state_lock);
++    for (const json& event : pending_events) {
++        out.push_back(event.dump() + "\n");
++    }
++    pending_events.clear();
++    for (int i = 0; i < device_count; i++) {
++        for (int j = 0; j < devices[i].channel_count; j++) {
++            channel_list.push_back(channel_telemetry(i, devices[i].channels + j, now));
++        }
++        if (reseed_at[i] > 0 && now >= reseed_at[i]) {
++            reseed_at[i] = 0;
++        }
++    }
++    pthread_mutex_unlock(&control_state_lock);
++    json telemetry = {{"type", "telemetry"}, {"ts", now}, {"seq", ++telemetry_seq}, {"devices", device_list}, {"channels", channel_list}};
++    out.push_back(telemetry.dump() + "\n");
++    return out;
++}
++
++/* ---- socket handling ---- */
++
++struct client_t {
++    int fd = -1;
++    string in, out;
++
++    void drop(void) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        fd = -1;
++        in.clear();
++        out.clear();
++    }
++
++    void flush(void) {
++        while (fd >= 0 && !out.empty()) {
++            const ssize_t sent = send(fd, out.data(), out.size(), MSG_NOSIGNAL);
++            if (sent > 0) {
++                out.erase(0, sent);
++            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                return;
++            } else {
++                drop();
++            }
++        }
++    }
++};
++
++static void* control_main(void*) {
++    client_t client;
++    double next_report = now_seconds() + TELEMETRY_INTERVAL;
++
++    while (!control_quit && !do_exit) {
++        struct pollfd fds[2] = {{listen_fd, POLLIN, 0}, {client.fd, (short)(client.out.empty() ? POLLIN : POLLIN | POLLOUT), 0}};
++        const int wait_ms = std::max(0, (int)((next_report - now_seconds()) * 1000));
++        if (poll(fds, 2, wait_ms) < 0 && errno != EINTR) {
++            log(LOG_ERR, "control socket: poll failed: %s\n", strerror(errno));
++            break;
++        }
++        if (fds[0].revents & POLLIN) {
++            const int fd = accept(listen_fd, NULL, NULL);
++            if (fd >= 0) {
++                client.drop();  // a new connection replaces the old one
++                fcntl(fd, F_SETFL, O_NONBLOCK);
++                client.fd = fd;
++                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows"}}};
++                client.out = hello.dump() + "\n";
++                fds[1].revents = 0;
++            }
++        }
++        if (client.fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
++            char buf[4096];
++            const ssize_t got = recv(client.fd, buf, sizeof(buf), 0);
++            if (got > 0) {
++                client.in.append(buf, got);
++            } else if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
++                client.drop();
++            }
++            size_t end;
++            while (client.fd >= 0 && (end = client.in.find('\n')) != string::npos) {
++                bool reload = false;
++                client.out += handle_line(client.in.substr(0, end), &reload);
++                client.in.erase(0, end + 1);
++                if (reload) {
++                    client.flush();
++                    log(LOG_NOTICE, "Reload requested, exiting\n");
++                    control_exit_code = 75;
++                    do_exit = 1;
++                }
++            }
++            if (client.in.size() > MAX_LINE) {
++                client.drop();
++            }
++        }
++        if (now_seconds() >= next_report) {
++            next_report = now_seconds() + TELEMETRY_INTERVAL;
++            // Always collect, so that counters and buffers stay current without a client.
++            for (const string& message : collect_messages()) {
++                const bool droppable = message.compare(0, 9, "{\"channel") == 0;
++                if (client.fd >= 0 && !(droppable && client.out.size() > MAX_LINE)) {
++                    client.out += message;
++                }
++            }
++        }
++        client.flush();
++        if (client.out.size() > 4 * MAX_LINE) {
++            client.drop();  // not reading at all
++        }
++    }
++    client.drop();
++    return NULL;
++}
++
++bool control_start(void) {
++    if (control_socket_path == NULL) {
++        return true;
++    }
++    struct sockaddr_un address = {};
++    address.sun_family = AF_UNIX;
++    if (strlen(control_socket_path) >= sizeof(address.sun_path)) {
++        log(LOG_ERR, "control_socket path is too long\n");
++        return false;
++    }
++    strcpy(address.sun_path, control_socket_path);
++    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    unlink(control_socket_path);
++    if (listen_fd < 0 || bind(listen_fd, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(listen_fd, 2) != 0) {
++        log(LOG_ERR, "Cannot listen on %s: %s\n", control_socket_path, strerror(errno));
++        return false;
++    }
++    // Hand the socket to whoever owns its directory, so that an unprivileged client can use it.
++    string directory(control_socket_path);
++    directory.erase(directory.find_last_of('/') + 1);
++    struct stat info;
++    if (stat(directory.empty() ? "." : directory.c_str(), &info) == 0 && chown(control_socket_path, info.st_uid, info.st_gid) != 0) {
++        log(LOG_WARNING, "Cannot change owner of %s: %s\n", control_socket_path, strerror(errno));
++    }
++    chmod(control_socket_path, 0660);
++
++    reseed_at.assign(device_count, 0);
++    for (int i = 0; i < device_count; i++) {
++        pthread_mutex_lock(&devices[i].input->buffer_lock);
++        devices[i].input->collect_raw_stats = true;
++        pthread_mutex_unlock(&devices[i].input->buffer_lock);
++        for (int j = 0; j < devices[i].channel_count; j++) {
++            probe_t* probe = new probe_t();
++            probe->levels.reserve(WAVE_RATE / 4);
++            pthread_mutex_lock(&control_state_lock);
++            devices[i].channels[j].probe = probe;
++            pthread_mutex_unlock(&control_state_lock);
++        }
++    }
++    if (pthread_create(&control_thread, NULL, &control_main, NULL) != 0) {
++        return false;
++    }
++    control_running = true;
++    log(LOG_INFO, "Control socket listening on %s\n", control_socket_path);
++    return true;
++}
++
++void control_stop(void) {
++    if (!control_running) {
++        return;
++    }
++    control_quit = 1;
++    pthread_join(control_thread, NULL);
++    close(listen_fd);
++    unlink(control_socket_path);
++    control_running = false;
++}
+diff --git a/src/control.h b/src/control.h
+new file mode 100644
+index 0000000..c2c2557
+--- /dev/null
++++ b/src/control.h
+@@ -0,0 +1,45 @@
++/*
++ * control.h
++ * Runtime control and telemetry over a Unix socket, as newline delimited JSON.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef _CONTROL_H
++#define _CONTROL_H 1
++
++#include <pthread.h>
++#include <stddef.h>
++#include <vector>
++
++struct channel_t;
++struct freq_t;
++
++// Per channel measurements, written by the demod thread and drained by the control thread.
++struct probe_t {
++    std::vector<float> levels;  // every 8th raw bin magnitude since the last report
++    unsigned int count;
++    float signal_max;
++    float noise_level;  // estimate from the last interval, 0 until there is one
++    double last_active;
++    bool was_open;
++    double opened_at;
++    float peak_ratio;
++    int freq;  // frequency the open transmission was on
++};
++
++// Guards probes, squelch settings, mute flags and which window is live.
++extern pthread_mutex_t control_state_lock;
++extern char* control_socket_path;
++extern volatile int control_exit_code;
++
++// Called by the demod thread, with control_state_lock held, once per wave sample.
++void control_sample(channel_t* channel, freq_t* fparms, float level);
++
++bool control_start(void);
++void control_stop(void);
++
++#endif /* _CONTROL_H */
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index 9a569fe..38db7f2 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -520,6 +520,7 @@ void* demodulate(void* params) {
+         dev->waveend += FFT_BATCH;
+ 
+         if (dev->waveend >= WAVE_BATCH + AGC_EXTRA) {
++            pthread_mutex_lock(&control_state_lock);
+             for (int i = 0; i < dev->channel_count; i++) {
+                 AFC afc(dev, i);
+                 channel_t* channel = dev->channels + i;
+@@ -532,6 +533,16 @@ void* demodulate(void* params) {
+                     float& real = channel->iq_in[2 * (j - AGC_EXTRA)];
+                     float& imag = channel->iq_in[2 * (j - AGC_EXTRA) + 1];
+ 
++                    // Not tuned to this channel, or the retune has not settled yet.
++                    if (!channel->live || channel->settle_left > 0) {
++                        if (channel->live) {
++                            channel->settle_left--;
++                        }
++                        channel->waveout[j] = 0;
++                        continue;
++                    }
++
++                    const float raw_level = channel->wavein[j];
+                     fparms->squelch.process_raw_sample(channel->wavein[j]);
+ 
+                     // If squelch is open / opening and using I/Q, then cleanup the signal and possibly update squelch.
+@@ -620,7 +631,7 @@ void* demodulate(void* params) {
+                         fparms->notch_filter.apply(waveout);
+ 
+                         // apply the ampfactor
+-                        waveout *= fparms->ampfactor;
++                        waveout *= fparms->muted ? 0.0f : fparms->ampfactor;
+ 
+                         // make sure the value is between +/- 1 (requirement for libmp3lame)
+                         if (isnan(waveout)) {
+@@ -645,6 +656,7 @@ void* demodulate(void* params) {
+                             channel->iq_out[2 * (j - AGC_EXTRA) + 1] = 0;
+                         }
+                     }
++                    control_sample(channel, fparms, raw_level);
+                 }
+                 memmove(channel->wavein, channel->wavein + WAVE_BATCH, (dev->waveend - WAVE_BATCH) * sizeof(float));
+                 if (channel->needs_raw_iq) {
+@@ -674,6 +686,7 @@ void* demodulate(void* params) {
+                     channel->freqlist[channel->freq_idx].active_counter++;
+                 }
+             }
++            pthread_mutex_unlock(&control_state_lock);
+             if (dev->waveavail == 1) {
+                 debug_print("devices[%d]: output channel overrun\n", device_num);
+                 dev->output_overrun_count++;
+@@ -857,6 +870,8 @@ int main(int argc, char* argv[]) {
+             log_scan_activity = true;
+         if (root.exists("stats_filepath"))
+             stats_filepath = strdup(root["stats_filepath"]);
++        if (root.exists("control_socket"))
++            control_socket_path = strdup(root["control_socket"]);
+         parse_global_double(root, "stats_update_interval", &stats_update_interval);
+         if (!valid_stats_update_interval(stats_update_interval)) {
+             cerr << "Configuration error: stats_update_interval must be greater than 0\n";
+@@ -1140,12 +1155,19 @@ int main(int argc, char* argv[]) {
+         pthread_create(&demod_threads[i], NULL, &demodulate, &demod_params[i]);
+     }
+ 
++    // Only now, so that nothing is reported before samples are being processed. FFT planning
++    // above can take several seconds.
++    if (!control_start()) {
++        error();
++    }
++
+     // Wait for demod threads to exit
+     for (int i = 0; i < demod_thread_count; i++) {
+         pthread_join(demod_threads[i], NULL);
+     }
+ 
+     log(LOG_INFO, "Cleaning up\n");
++    control_stop();
+     for (int i = 0; i < device_count; i++) {
+         if (devices[i].mode == R_SCAN)
+             pthread_join(devices[i].controller_thread, NULL);
+@@ -1192,5 +1214,5 @@ int main(int argc, char* argv[]) {
+ #ifdef WITH_PROFILING
+     ProfilerStop();
+ #endif /* WITH_PROFILING */
+-    return 0;
++    return control_exit_code;
+ }
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 8d58112..04c652e 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -32,6 +32,7 @@
+ #include <string>
+ 
+ #include "config.h"
++#include "control.h"
+ 
+ #ifdef WITH_BCM_VC
+ #include "hello_fft/gpu_fft.h"
+@@ -261,6 +262,8 @@ struct freq_t {
+     LowpassFilter lowpass_filter;  // lowpass filter, applied to I/Q after derotation, set at bandwidth/2 to remove out of band noise
+     enum modulations modulation;
+     size_t split_tx_dropped_count;  // transmissions dropped for being shorter than split_tx_drop_shorter_than
++    bool muted;                     // silences the audio; the channel is still measured
++    float squelch_snr_db;           // as set by config or the control socket
+ };
+ struct channel_t {
+     float wavein[WAVE_LEN];      // FFT output waveform
+@@ -288,6 +291,11 @@ struct channel_t {
+     output_t* outputs;
+     int highpass;  // highpass filter cutoff
+     int lowpass;   // lowpass filter cutoff
++    int device_index;
++    int window;       // which scan window the channel belongs to
++    bool live;        // false while another window is tuned
++    int settle_left;  // wave samples to skip after a retune
++    probe_t* probe;   // NULL unless the control socket is enabled
+ };
+ 
+ enum rec_modes { R_MULTICHANNEL, R_SCAN };
+@@ -311,6 +319,11 @@ struct device_t {
+     int failed;
+     enum rec_modes mode;
+     size_t output_overrun_count;
++    int window_count;  // 0 unless the device cycles between centre frequencies
++    int* window_centres;
++    int active_window;
++    double window_dwell;
++    THREAD window_thread;
+ };
+ 
+ struct mixinput_t {
+-- 
+2.54.0 (Apple Git-157)
+

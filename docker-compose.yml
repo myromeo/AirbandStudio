@@ -1,0 +1,18 @@
+# AirbandStudio for Portainer or `docker compose up -d` on the Pi. No settings are required.
+# The image is built by GitHub (.github/workflows/build.yml); nothing is compiled on the Pi.
+services:
+  airband:
+    image: ghcr.io/myromeo/airbandstudio:latest
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      AIRBAND_SERIAL: ${AIRBAND_SERIAL:-00000001}
+    ports:
+      - "${AIRBAND_PORT:-8080}:8080"
+    volumes:
+      - data:/data
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+
+volumes:
+  data:

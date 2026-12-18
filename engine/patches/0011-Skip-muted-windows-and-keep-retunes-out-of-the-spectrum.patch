@@ -1,0 +1,72 @@
+Subject: [PATCH] Skip muted windows and keep retunes out of the spectrum
+
+A window whose channels are all muted is passed over while cycling. The
+spectrum is cleared on a retune and only summed once the new window has
+settled, so a frame never mixes two windows.
+---
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index cc2618b..24e085a 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -174,7 +174,24 @@ void* window_thread(void* params) {
+             continue;
+         }
+         idle = 0;
+-        const int next = held >= 0 ? held : (dev->active_window + 1) % dev->window_count;
++        int next = held;
++        if (next < 0) {
++            // Windows whose channels are all muted are passed over.
++            pthread_mutex_lock(&control_state_lock);
++            for (int step = 1; step < dev->window_count && next < 0; step++) {
++                const int candidate = (dev->active_window + step) % dev->window_count;
++                for (int j = 0; j < dev->channel_count; j++) {
++                    if (dev->channels[j].window == candidate && !dev->channels[j].freqlist[0].muted) {
++                        next = candidate;
++                        break;
++                    }
++                }
++            }
++            pthread_mutex_unlock(&control_state_lock);
++            if (next < 0) {
++                continue;
++            }
++        }
+ 
+         // Stop processing before retuning, so nothing is demodulated from the wrong window.
+         pthread_mutex_lock(&control_state_lock);
+@@ -193,6 +210,11 @@ void* window_thread(void* params) {
+             channel->live = channel->window == next;
+             channel->settle_left = settle_samples;
+         }
++        // The spectrum so far belongs to the old window.
++        if (dev->spectrum != NULL) {
++            memset(dev->spectrum, 0, fft_size * sizeof(float));
++            dev->spectrum_count = 0;
++        }
+         pthread_mutex_unlock(&control_state_lock);
+     }
+     return 0;
+@@ -539,10 +561,20 @@ void* demodulate(void* params) {
+         if (control_spectrum_on && dev->spectrum != NULL && ++dev->spectrum_skip >= SPECTRUM_DECIMATION) {
+             dev->spectrum_skip = 0;
+             pthread_mutex_lock(&control_state_lock);
+-            for (size_t i = 0; i < fft_size; i++) {
+-                dev->spectrum[i] += fftout[i][0] * fftout[i][0] + fftout[i][1] * fftout[i][1];
++            // Only once a window is tuned and settled, so no frame mixes two windows.
++            bool settled = false;
++            for (int j = 0; j < dev->channel_count; j++) {
++                if (dev->channels[j].live) {
++                    settled = dev->channels[j].settle_left <= 0;
++                    break;
++                }
++            }
++            if (settled) {
++                for (size_t i = 0; i < fft_size; i++) {
++                    dev->spectrum[i] += fftout[i][0] * fftout[i][0] + fftout[i][1] * fftout[i][1];
++                }
++                dev->spectrum_count++;
+             }
+-            dev->spectrum_count++;
+             pthread_mutex_unlock(&control_state_lock);
+         }
+ #endif /* WITH_BCM_VC */

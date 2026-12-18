@@ -1,0 +1,187 @@
+Subject: [PATCH] Send the spectrum over the control socket
+
+Off until set_spectrum asks for it: 256 bins, five frames a second.
+---
+diff --git a/src/control.cpp b/src/control.cpp
+index 1e41ce1..d41e205 100644
+--- a/src/control.cpp
++++ b/src/control.cpp
+@@ -33,8 +33,11 @@ using std::string;
+ pthread_mutex_t control_state_lock = PTHREAD_MUTEX_INITIALIZER;
+ char* control_socket_path = NULL;
+ volatile int control_exit_code = 0;
++volatile bool control_spectrum_on = false;
+ 
+ static const double TELEMETRY_INTERVAL = 0.5;
++static const double SPECTRUM_INTERVAL = 0.2;
++static const size_t SPECTRUM_BINS = 256;
+ static const double RESEED_DELAY = 1.0;
+ static const float DEFAULT_SQUELCH_SNR_DB = 9.54f;
+ static const size_t MAX_LINE = 64 * 1024;
+@@ -281,6 +284,54 @@ static json set_channel(const json& request) {
+     return result;
+ }
+ 
++static json set_spectrum(const json& request) {
++    const bool enabled = request.at("enabled").get<bool>();
++    pthread_mutex_lock(&control_state_lock);
++    for (int i = 0; i < device_count; i++) {
++        if (devices[i].spectrum != NULL) {
++            memset(devices[i].spectrum, 0, fft_size * sizeof(float));
++            devices[i].spectrum_count = 0;
++        }
++    }
++    control_spectrum_on = enabled;
++    pthread_mutex_unlock(&control_state_lock);
++    return json{{"enabled", enabled}};
++}
++
++// One frame per device: the strongest FFT bin in each of SPECTRUM_BINS slices, lowest first.
++static std::vector<string> collect_spectrum(void) {
++    std::vector<string> out;
++    std::vector<float> power(fft_size);
++    for (int i = 0; i < device_count; i++) {
++        device_t* dev = devices + i;
++        pthread_mutex_lock(&control_state_lock);
++        const int count = dev->spectrum_count;
++        if (count > 0) {
++            memcpy(power.data(), dev->spectrum, fft_size * sizeof(float));
++            memset(dev->spectrum, 0, fft_size * sizeof(float));
++            dev->spectrum_count = 0;
++        }
++        const int centre = dev->window_count > 1 ? dev->window_centres[dev->active_window] : dev->input->centerfreq;
++        pthread_mutex_unlock(&control_state_lock);
++        if (count == 0) {
++            continue;
++        }
++        const size_t bins = std::min(SPECTRUM_BINS, (size_t)fft_size);
++        json values = json::array();
++        for (size_t b = 0; b < bins; b++) {
++            float strongest = 0;
++            for (size_t n = b * fft_size / bins; n < (b + 1) * fft_size / bins; n++) {
++                // The FFT starts at the centre frequency, so begin half way round.
++                strongest = std::max(strongest, power[(n + fft_size / 2) % fft_size]);
++            }
++            values.push_back((int)lround(level_to_dBFS(std::max(sqrtf(strongest / count), 1e-6f))));
++        }
++        const json frame = {{"type", "spectrum"}, {"dev", i}, {"ts", now_seconds()}, {"centre_hz", centre}, {"sample_rate", dev->input->sample_rate}, {"bins", values}};
++        out.push_back(frame.dump() + "\n");
++    }
++    return out;
++}
++
+ static string handle_line(const string& line, bool* reload) {
+     json id = nullptr;
+     json reply;
+@@ -302,6 +353,8 @@ static string handle_line(const string& line, bool* reload) {
+             result = set_correction(request);
+         } else if (cmd == "set_channel") {
+             result = set_channel(request);
++        } else if (cmd == "set_spectrum") {
++            result = set_spectrum(request);
+         } else if (cmd == "reload") {
+             *reload = true;
+             result = json::object();
+@@ -442,10 +495,12 @@ struct client_t {
+ static void* control_main(void*) {
+     client_t client;
+     double next_report = now_seconds() + TELEMETRY_INTERVAL;
++    double next_spectrum = 0;
+ 
+     while (!control_quit && !do_exit) {
+         struct pollfd fds[2] = {{listen_fd, POLLIN, 0}, {client.fd, (short)(client.out.empty() ? POLLIN : POLLIN | POLLOUT), 0}};
+-        const int wait_ms = std::max(0, (int)((next_report - now_seconds()) * 1000));
++        const double next = control_spectrum_on ? std::min(next_report, next_spectrum) : next_report;
++        const int wait_ms = std::max(0, (int)((next - now_seconds()) * 1000));
+         if (poll(fds, 2, wait_ms) < 0 && errno != EINTR) {
+             log(LOG_ERR, "control socket: poll failed: %s\n", strerror(errno));
+             break;
+@@ -454,9 +509,10 @@ static void* control_main(void*) {
+             const int fd = accept(listen_fd, NULL, NULL);
+             if (fd >= 0) {
+                 client.drop();  // a new connection replaces the old one
++                control_spectrum_on = false;
+                 fcntl(fd, F_SETFL, O_NONBLOCK);
+                 client.fd = fd;
+-                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows"}}};
++                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows", "spectrum"}}};
+                 client.out = hello.dump() + "\n";
+                 fds[1].revents = 0;
+             }
+@@ -495,6 +551,15 @@ static void* control_main(void*) {
+                 }
+             }
+         }
++        if (control_spectrum_on && now_seconds() >= next_spectrum) {
++            next_spectrum = now_seconds() + SPECTRUM_INTERVAL;
++            for (const string& frame : collect_spectrum()) {
++                // Frames are dropped rather than queued behind a slow reader.
++                if (client.fd >= 0 && client.out.size() <= MAX_LINE) {
++                    client.out += frame;
++                }
++            }
++        }
+         client.flush();
+         if (client.out.size() > 4 * MAX_LINE) {
+             client.drop();  // not reading at all
+@@ -535,6 +600,10 @@ bool control_start(void) {
+         pthread_mutex_lock(&devices[i].input->buffer_lock);
+         devices[i].input->collect_raw_stats = true;
+         pthread_mutex_unlock(&devices[i].input->buffer_lock);
++        float* spectrum = (float*)XCALLOC(fft_size, sizeof(float));
++        pthread_mutex_lock(&control_state_lock);
++        devices[i].spectrum = spectrum;
++        pthread_mutex_unlock(&control_state_lock);
+         for (int j = 0; j < devices[i].channel_count; j++) {
+             probe_t* probe = new probe_t();
+             probe->levels.reserve(WAVE_RATE / 4);
+diff --git a/src/control.h b/src/control.h
+index c2c2557..75a3e2b 100644
+--- a/src/control.h
++++ b/src/control.h
+@@ -36,6 +36,11 @@ extern pthread_mutex_t control_state_lock;
+ extern char* control_socket_path;
+ extern volatile int control_exit_code;
+ 
++// Set while the client wants spectrum frames.
++extern volatile bool control_spectrum_on;
++// The demod thread adds every this many FFTs to the spectrum, about 500 a second.
++static const int SPECTRUM_DECIMATION = 16;
++
+ // Called by the demod thread, with control_state_lock held, once per wave sample.
+ void control_sample(channel_t* channel, freq_t* fparms, float level);
+ 
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index 7a80de7..faa325d 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -533,6 +533,15 @@ void* demodulate(void* params) {
+         gpu_fft_execute(fft);
+ #else
+         fftwf_execute(demod_params->fft);
++        if (control_spectrum_on && dev->spectrum != NULL && ++dev->spectrum_skip >= SPECTRUM_DECIMATION) {
++            dev->spectrum_skip = 0;
++            pthread_mutex_lock(&control_state_lock);
++            for (size_t i = 0; i < fft_size; i++) {
++                dev->spectrum[i] += fftout[i][0] * fftout[i][0] + fftout[i][1] * fftout[i][1];
++            }
++            dev->spectrum_count++;
++            pthread_mutex_unlock(&control_state_lock);
++        }
+ #endif /* WITH_BCM_VC */
+ 
+ #ifdef WITH_BCM_VC
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 04c652e..4556e75 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -324,6 +324,9 @@ struct device_t {
+     int active_window;
+     double window_dwell;
+     THREAD window_thread;
++    float* spectrum;  // summed bin power for the control socket, NULL without it
++    int spectrum_count;
++    int spectrum_skip;
+ };
+ 
+ struct mixinput_t {

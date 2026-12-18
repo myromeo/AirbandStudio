@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: myromeo <60740643+myromeo@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:10:06 +0000
+Subject: [PATCH] Collect raw sample statistics in the input buffer
+
+---
+ src/input-common.h    | 11 +++++++++++
+ src/input-helpers.cpp | 31 +++++++++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+
+diff --git a/src/input-common.h b/src/input-common.h
+index 059d6f9..a6a0d50 100644
+--- a/src/input-common.h
++++ b/src/input-common.h
+@@ -20,6 +20,7 @@
+ #ifndef _INPUT_COMMON_H
+ #define _INPUT_COMMON_H 1
+ #include <pthread.h>
++#include <stdint.h>
+ #include <libconfig.h++>
+ 
+ #if __GNUC__ >= 4
+@@ -36,6 +37,14 @@ typedef enum { INPUT_UNKNOWN = 0, INPUT_INITIALIZED, INPUT_RUNNING, INPUT_FAILED
+ 
+ typedef struct input_t input_t;
+ 
++// Raw uint8 sample statistics since the last reset, guarded by buffer_lock.
++struct raw_stats_t {
++    uint64_t bytes;
++    uint64_t clipped;      // bytes at the rails: 0, 1, 254, 255
++    uint64_t sum_squares;  // of (2 * byte - 255)
++    uint32_t peak;         // largest |2 * byte - 255|
++};
++
+ enum gain_modes { GAIN_MANUAL = 0, GAIN_TUNER_AGC, GAIN_RTL_AGC };
+ 
+ struct input_t {
+@@ -43,6 +52,8 @@ struct input_t {
+     void* dev_data;
+     size_t buf_size, bufs, bufe;
+     size_t overflow_count;
++    bool collect_raw_stats;
++    raw_stats_t raw_stats;
+     input_state_t state;
+     sample_format_t sfmt;
+     float fullscale;
+diff --git a/src/input-helpers.cpp b/src/input-helpers.cpp
+index 172a91a..00a2d1a 100644
+--- a/src/input-helpers.cpp
++++ b/src/input-helpers.cpp
+@@ -24,6 +24,29 @@
+ #include "input-common.h"  // input_t
+ #include "rtl_airband.h"   // debug_print
+ 
++// Written without branches so the compiler can vectorise it.
++static raw_stats_t measure_u8(const unsigned char* buf, size_t len) {
++    raw_stats_t stats = {len, 0, 0, 0};
++    // 32 bit accumulators cannot overflow within one block.
++    static const size_t block = 32768;
++    for (size_t start = 0; start < len; start += block) {
++        const size_t end = std::min(len, start + block);
++        uint32_t clipped = 0, peak = 0;
++        uint64_t sum = 0;
++        for (size_t i = start; i < end; i++) {
++            const int32_t value = 2 * (int32_t)buf[i] - 255;
++            const uint32_t magnitude = (uint32_t)(value < 0 ? -value : value);
++            clipped += magnitude >= 253;
++            peak = magnitude > peak ? magnitude : peak;
++            sum += magnitude * magnitude;
++        }
++        stats.clipped += clipped;
++        stats.sum_squares += sum;
++        stats.peak = std::max(stats.peak, peak);
++    }
++    return stats;
++}
++
+ /* Write input data into circular buffer input->buffer.
+  * In general, input->buffer_size is not an exact multiple of len,
+  * so we have to take care about proper wrapping.
+@@ -37,7 +60,15 @@
+ void circbuffer_append(input_t* const input, unsigned char* buf, size_t len) {
+     if (len == 0)
+         return;
++    const bool measure = input->collect_raw_stats && input->sfmt == SFMT_U8;
++    const raw_stats_t stats = measure ? measure_u8(buf, len) : raw_stats_t();
+     pthread_mutex_lock(&input->buffer_lock);
++    if (measure) {
++        input->raw_stats.bytes += stats.bytes;
++        input->raw_stats.clipped += stats.clipped;
++        input->raw_stats.sum_squares += stats.sum_squares;
++        input->raw_stats.peak = std::max(input->raw_stats.peak, stats.peak);
++    }
+     size_t space_left = input->buf_size - input->bufe;
+     if (space_left >= len) {
+         memcpy(input->buffer + input->bufe, buf, len);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,223 @@
+Subject: [PATCH] Measure how far each carrier is from its channel
+
+The phase step between successive samples of a channel's FFT bin gives the offset of
+the carrier from the channel frequency, to a fraction of a hertz. The bins either side
+say roughly where the carrier is, so the 8 kHz ambiguity of the phase can be resolved.
+Telemetry carries offset_hz and offset_coh per channel.
+---
+diff --git a/src/control.cpp b/src/control.cpp
+index e9a6a98..3439a29 100644
+--- a/src/control.cpp
++++ b/src/control.cpp
+@@ -105,6 +105,27 @@ void control_sample(channel_t* channel, freq_t* fparms, float level) {
+     }
+ }
+ 
++void control_carrier(channel_t* channel, bool valid, float re, float im) {
++    probe_t* probe = channel->probe;
++    if (probe == NULL) {
++        return;
++    }
++    if (!valid) {
++        probe->prev_valid = false;
++        return;
++    }
++    if (probe->prev_valid) {
++        // z[n] * conj(z[n-1]): its angle is the carrier's phase step over one hop.
++        probe->acc_re += re * probe->prev_re + im * probe->prev_im;
++        probe->acc_im += im * probe->prev_re - re * probe->prev_im;
++        probe->acc_den += sqrt(((double)re * re + (double)im * im) * (probe->prev_re * probe->prev_re + probe->prev_im * probe->prev_im));
++        probe->acc_n++;
++    }
++    probe->prev_re = re;
++    probe->prev_im = im;
++    probe->prev_valid = true;
++}
++
+ /* ---- replies and telemetry ---- */
+ 
+ struct command_error {
+@@ -446,6 +467,60 @@ static json device_telemetry(int index) {
+     return out;
+ }
+ 
++// Where the carrier lies against the channel's nominal frequency, from what control_carrier
++// and the coarse bin powers gathered since the last report.
++//
++// The bin's samples arrive WAVE_RATE times a second, so the phase step gives the offset
++// modulo that rate, to a fraction of a hertz when the carrier is strong. The five bin
++// powers say roughly where it is, which picks the right multiple. The coherence is the
++// length of the summed products over the sum of their lengths: 1 for a clean carrier,
++// near 0 for noise. Caller holds control_state_lock.
++static void carrier_offset(int index, channel_t* channel, freq_t* f, json& out) {
++    probe_t* probe = channel->probe;
++    out["offset_hz"] = nullptr;
++    out["offset_coh"] = nullptr;
++    if (channel->live && probe->acc_n >= WAVE_RATE / 8 && probe->acc_den > 0) {
++        device_t* dev = devices + index;
++        const double rate = dev->input->sample_rate;
++        const double hop = round(rate / WAVE_RATE);
++        const double per_second = rate / hop;
++        const double nominal = (f->frequency - dev->input->centerfreq) / per_second;
++        double turns = atan2(probe->acc_im, probe->acc_re) / (2 * M_PI) - nominal;
++        turns -= round(turns);
++        double hz = turns * per_second;
++        // The strongest of the five bins, placed between itself and its neighbours by
++        // fitting a parabola to the log powers (exact for a Gaussian, close for this window).
++        int peak = 0;
++        for (int k = 1; k < 5; k++) {
++            if (probe->coarse[k] > probe->coarse[peak]) {
++                peak = k;
++            }
++        }
++        if (probe->coarse[peak] > 0) {
++            double where = peak - 2;
++            if (peak > 0 && peak < 4 && probe->coarse[peak - 1] > 0 && probe->coarse[peak + 1] > 0) {
++                const double below = log(probe->coarse[peak - 1]), mid = log(probe->coarse[peak]), above = log(probe->coarse[peak + 1]);
++                const double curve = below - 2 * mid + above;
++                if (curve < 0) {
++                    where += std::max(-0.5, std::min(0.5, 0.5 * (below - above) / curve));
++                }
++            }
++            const double bin_hz = rate / fft_size;
++            const size_t bin = dev->base_bins[channel - dev->channels];
++            const double bin_centre = (bin < fft_size / 2 ? (double)bin : (double)bin - (double)fft_size) * bin_hz;
++            const double coarse = bin_centre + where * bin_hz - (f->frequency - dev->input->centerfreq);
++            hz += per_second * round((coarse - hz) / per_second);
++        }
++        out["offset_hz"] = round_to(hz, 0.1);
++        out["offset_coh"] = round_to(hypot(probe->acc_re, probe->acc_im) / probe->acc_den, 0.01);
++    }
++    probe->acc_re = probe->acc_im = probe->acc_den = 0;
++    probe->acc_n = 0;
++    for (int k = 0; k < 5; k++) {
++        probe->coarse[k] = 0;
++    }
++}
++
+ // Caller holds control_state_lock.
+ static json channel_telemetry(int index, channel_t* channel, double now) {
+     probe_t* probe = channel->probe;
+@@ -483,6 +558,7 @@ static json channel_telemetry(int index, channel_t* channel, double now) {
+                 {"squelch_threshold_dbfs", round_to(level_to_dBFS(f->squelch.squelch_level()), 0.01)}};
+     probe->signal_max = 0;
+     probe->busy = false;
++    carrier_offset(index, channel, f, out);
+     return out;
+ }
+ 
+diff --git a/src/control.h b/src/control.h
+index d9b6e21..2b49687 100644
+--- a/src/control.h
++++ b/src/control.h
+@@ -30,6 +30,14 @@ struct probe_t {
+     double opened_at;
+     float peak_ratio;
+     int freq;  // frequency the open transmission was on
++
++    // Carrier offset: the phase step between successive samples of the channel's FFT bin,
++    // summed since the last report. prev_* is the last sample, for the next product.
++    double prev_re, prev_im;
++    bool prev_valid;
++    double acc_re, acc_im, acc_den;
++    unsigned int acc_n;
++    double coarse[5];  // power in the bins from two below to two above the channel's own
+ };
+ 
+ // Guards probes, squelch settings, mute flags and which window is live.
+@@ -45,6 +53,10 @@ static const int SPECTRUM_DECIMATION = 16;
+ // Called by the demod thread, with control_state_lock held, once per wave sample.
+ void control_sample(channel_t* channel, freq_t* fparms, float level);
+ 
++// Called in the same place with the raw bin value (before any filtering), or with
++// valid = false when the channel is not being received.
++void control_carrier(channel_t* channel, bool valid, float re, float im);
++
+ bool control_start(void);
+ void control_stop(void);
+ 
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index 84f86e3..cc2618b 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -557,7 +557,7 @@ void* demodulate(void* params) {
+                 *wavein = sqrtf(fftout->im * fftout->im + fftout->re * fftout->re);
+         }
+         for (int j = 0; j < dev->channel_count; j++) {
+-            if (dev->channels[j].needs_raw_iq) {
++            if (dev->channels[j].needs_raw_iq || dev->channels[j].probe != NULL) {
+                 struct GPU_FFT_COMPLEX* ptr = fft->out;
+                 for (int job = 0; job < FFT_BATCH; job++) {
+                     dev->channels[j].iq_in[2 * (dev->waveend + job)] = ptr[dev->bins[j]].re;
+@@ -568,10 +568,19 @@ void* demodulate(void* params) {
+         }
+ #else
+         for (int j = 0; j < dev->channel_count; j++) {
+-            dev->channels[j].wavein[dev->waveend] = sqrtf(fftout[dev->bins[j]][0] * fftout[dev->bins[j]][0] + fftout[dev->bins[j]][1] * fftout[dev->bins[j]][1]);
+-            if (dev->channels[j].needs_raw_iq) {
+-                dev->channels[j].iq_in[2 * dev->waveend] = fftout[dev->bins[j]][0];
+-                dev->channels[j].iq_in[2 * dev->waveend + 1] = fftout[dev->bins[j]][1];
++            channel_t* channel = dev->channels + j;
++            const size_t bin = dev->bins[j];
++            channel->wavein[dev->waveend] = sqrtf(fftout[bin][0] * fftout[bin][0] + fftout[bin][1] * fftout[bin][1]);
++            if (channel->needs_raw_iq || channel->probe != NULL) {
++                channel->iq_in[2 * dev->waveend] = fftout[bin][0];
++                channel->iq_in[2 * dev->waveend + 1] = fftout[bin][1];
++            }
++            if (channel->probe != NULL) {
++                // Where the carrier lies is read from the bins either side of the channel's own.
++                for (size_t k = 0; k < 5; k++) {
++                    const size_t near = (bin + fft_size - 2 + k) % fft_size;
++                    channel->coarse_batch[k] += fftout[near][0] * fftout[near][0] + fftout[near][1] * fftout[near][1];
++                }
+             }
+         }
+ #endif /* WITH_BCM_VC */
+@@ -588,6 +597,15 @@ void* demodulate(void* params) {
+                 // set to NO_SIGNAL, will be updated to SIGNAL based on squelch below
+                 channel->axcindicate = NO_SIGNAL;
+ 
++                if (channel->probe != NULL) {
++                    for (int k = 0; k < 5; k++) {
++                        if (channel->live && channel->settle_left <= 0) {
++                            channel->probe->coarse[k] += channel->coarse_batch[k];
++                        }
++                        channel->coarse_batch[k] = 0;
++                    }
++                }
++
+                 for (int j = AGC_EXTRA; j < WAVE_BATCH + AGC_EXTRA; j++) {
+                     float& real = channel->iq_in[2 * (j - AGC_EXTRA)];
+                     float& imag = channel->iq_in[2 * (j - AGC_EXTRA) + 1];
+@@ -598,8 +616,10 @@ void* demodulate(void* params) {
+                             channel->settle_left--;
+                         }
+                         channel->waveout[j] = 0;
++                        control_carrier(channel, false, 0, 0);
+                         continue;
+                     }
++                    control_carrier(channel, true, real, imag);
+ 
+                     const float raw_level = channel->wavein[j];
+                     fparms->squelch.process_raw_sample(channel->wavein[j]);
+@@ -730,7 +750,7 @@ void* demodulate(void* params) {
+                     control_sample(channel, fparms, raw_level);
+                 }
+                 memmove(channel->wavein, channel->wavein + WAVE_BATCH, (dev->waveend - WAVE_BATCH) * sizeof(float));
+-                if (channel->needs_raw_iq) {
++                if (channel->needs_raw_iq || channel->probe != NULL) {
+                     memmove(channel->iq_in, channel->iq_in + 2 * WAVE_BATCH, (dev->waveend - WAVE_BATCH) * sizeof(float) * 2);
+                 }
+ 
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 69293dc..d275d0a 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -297,6 +297,7 @@ struct channel_t {
+     bool live;        // false while another window is tuned
+     int settle_left;  // wave samples to skip after a retune
+     probe_t* probe;   // NULL unless the control socket is enabled
++    float coarse_batch[5];  // power in the bins around the channel's, since the last batch
+ };
+ 
+ enum rec_modes { R_MULTICHANNEL, R_SCAN };

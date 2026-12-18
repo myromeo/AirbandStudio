@@ -1,0 +1,50 @@
+Subject: [PATCH] Do not take a transmission for noise
+
+The noise figure was re-estimated every half second, also while a signal was
+present, so the reported SNR fell to about zero after the start of a call.
+---
+diff --git a/src/control.cpp b/src/control.cpp
+index b30ed93..6df49d5 100644
+--- a/src/control.cpp
++++ b/src/control.cpp
+@@ -80,6 +80,7 @@ void control_sample(channel_t* channel, freq_t* fparms, float level) {
+ 
+     const bool open = fparms->squelch.is_open();
+     if (open) {
++        probe->busy = true;
+         const float noise = probe->noise_level > 0 ? probe->noise_level : fparms->squelch.noise_level();
+         probe->peak_ratio = std::max(probe->peak_ratio, signal / noise);
+     }
+@@ -424,7 +425,11 @@ static json channel_telemetry(int index, channel_t* channel, double now) {
+         std::vector<float>::iterator q25 = probe->levels.begin() + probe->levels.size() / 4;
+         std::nth_element(probe->levels.begin(), q25, probe->levels.end());
+         const float estimate = MEAN_OVER_Q25 * *q25;
+-        probe->noise_level = estimate;
++        // A transmission raises the low percentile to its own level, so while the squelch
++        // is open the figure may only fall. A squelch set to "always open" says nothing.
++        if (!probe->busy || f->squelch_snr_db == 0 || probe->noise_level <= 0 || estimate < probe->noise_level) {
++            probe->noise_level = estimate;
++        }
+         probe->last_active = now;
+         if (reseed_at[index] > 0 && now >= reseed_at[index] && !f->squelch.is_open() && estimate > 0) {
+             f->squelch.set_noise_floor(estimate);
+@@ -447,6 +452,7 @@ static json channel_telemetry(int index, channel_t* channel, double now) {
+                 {"squelch_open", channel->live && f->squelch.is_open()},
+                 {"squelch_threshold_dbfs", round_to(level_to_dBFS(f->squelch.squelch_level()), 0.01)}};
+     probe->signal_max = 0;
++    probe->busy = false;
+     return out;
+ }
+ 
+diff --git a/src/control.h b/src/control.h
+index 75a3e2b..d9b6e21 100644
+--- a/src/control.h
++++ b/src/control.h
+@@ -26,6 +26,7 @@ struct probe_t {
+     float noise_level;  // estimate from the last interval, 0 until there is one
+     double last_active;
+     bool was_open;
++    bool busy;  // the squelch was open at some point since the last report
+     double opened_at;
+     float peak_ratio;
+     int freq;  // frequency the open transmission was on

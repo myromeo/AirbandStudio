@@ -1,0 +1,186 @@
+Subject: [PATCH] Separate the two AGC switches and allow holding a window
+
+The RTL2832 digital AGC is independent of the tuner gain mode. A held window
+lets a gain sweep measure against a station in it.
+---
+diff --git a/src/control.cpp b/src/control.cpp
+index 6df49d5..e9a6a98 100644
+--- a/src/control.cpp
++++ b/src/control.cpp
+@@ -113,7 +113,7 @@ struct command_error {
+ };
+ 
+ static const char* mode_name(gain_modes mode) {
+-    return mode == GAIN_TUNER_AGC ? "tuner_agc" : mode == GAIN_RTL_AGC ? "rtl_agc" : "manual";
++    return mode == GAIN_TUNER_AGC ? "tuner_agc" : "manual";
+ }
+ 
+ static json gain_value(const input_t* input) {
+@@ -158,7 +158,7 @@ static json get_state(void) {
+                                {"sample_rate", input->sample_rate},
+                                {"fft_size", fft_size},
+                                {"centre_freq", input->centerfreq},
+-                               {"gain_mode", mode_name(input->gain_mode)},
++                               {"gain_mode", mode_name(input->gain_mode)}, {"rtl_agc", input->rtl_agc},
+                                {"gain_db", gain_value(input)},
+                                {"ppm", input->correction},
+                                {"mode", dev->mode == R_SCAN ? "scan" : "multichannel"},
+@@ -206,21 +206,23 @@ static json set_gain(const json& request) {
+         wanted = number_in(request, "gain_db", 0, 60, 10);
+     } else if (mode_text == "tuner_agc") {
+         mode = GAIN_TUNER_AGC;
+-    } else if (mode_text == "rtl_agc") {
+-        mode = GAIN_RTL_AGC;
+     } else {
+         throw command_error{"bad_request", "unknown mode"};
+     }
+     const bool was_manual = input->gain_mode != GAIN_TUNER_AGC;
+     const int before = input->gain;
++    const bool rtl_before = input->rtl_agc;
++    input->rtl_agc = request.value("rtl_agc", rtl_before);
+     const int applied = input_set_gain(input, mode, wanted);
+     if (applied < 0) {
++        input->rtl_agc = rtl_before;
+         throw command_error{input->set_gain == NULL ? "unsupported" : "device_error", "could not set gain"};
+     }
+-    const bool nominal = was_manual && mode != GAIN_TUNER_AGC;
++    // Only a manual step changes the level by a known amount.
++    const bool nominal = was_manual && mode != GAIN_TUNER_AGC && input->rtl_agc == rtl_before;
+     follow_gain_change(index, nominal ? powf(10.0f, (applied - before) / 200.0f) : 1.0f);
+     log(LOG_INFO, "Device #%d: gain %s %.1f dB\n", index, mode_name(mode), applied / 10.0);
+-    return {{"mode", mode_name(mode)}, {"gain_db", gain_value(input)}};
++    return {{"mode", mode_name(mode)}, {"gain_db", gain_value(input)}, {"rtl_agc", input->rtl_agc}};
+ }
+ 
+ static json set_correction(const json& request) {
+@@ -343,6 +345,32 @@ static json set_audio(const json& request) {
+     return json{{"carrier_normalise", carrier}};
+ }
+ 
++// Keeps the tuner on one window, for measuring against a station there; null releases it.
++static json hold_window(const json& request) {
++    int index = 0;
++    device_t* dev = device_for(request, &index);
++    int held = 0;
++    if (!request.at("window").is_null()) {
++        const int window = number_in(request, "window", 0, 1000, 1);
++        if (window >= std::max(1, dev->window_count)) {
++            throw command_error{"out_of_range", "window"};
++        }
++        held = window + 1;
++    }
++    pthread_mutex_lock(&control_state_lock);
++    dev->held_window = held;
++    pthread_mutex_unlock(&control_state_lock);
++    return json{{"window", request.at("window")}};
++}
++
++static void release_windows(void) {
++    pthread_mutex_lock(&control_state_lock);
++    for (int i = 0; i < device_count; i++) {
++        devices[i].held_window = 0;
++    }
++    pthread_mutex_unlock(&control_state_lock);
++}
++
+ static string handle_line(const string& line, bool* reload) {
+     json id = nullptr;
+     json reply;
+@@ -368,6 +396,8 @@ static string handle_line(const string& line, bool* reload) {
+             result = set_spectrum(request);
+         } else if (cmd == "set_audio") {
+             result = set_audio(request);
++        } else if (cmd == "hold_window") {
++            result = hold_window(request);
+         } else if (cmd == "reload") {
+             *reload = true;
+             result = json::object();
+@@ -395,7 +425,7 @@ static json device_telemetry(int index) {
+ 
+     json out = {{"dev", index},
+                 {"tuner_gain_db", gain_value(input)},
+-                {"gain_mode", mode_name(input->gain_mode)},
++                {"gain_mode", mode_name(input->gain_mode)}, {"rtl_agc", input->rtl_agc},
+                 {"ppm", input->correction},
+                 {"clip_ratio", nullptr},
+                 {"peak_dbfs", nullptr},
+@@ -529,9 +559,10 @@ static void* control_main(void*) {
+             if (fd >= 0) {
+                 client.drop();  // a new connection replaces the old one
+                 control_spectrum_on = false;
++                release_windows();
+                 fcntl(fd, F_SETFL, O_NONBLOCK);
+                 client.fd = fd;
+-                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows", "spectrum", "audio"}}};
++                const json hello = {{"type", "hello"}, {"protocol", 1}, {"engine", string(RTL_AIRBAND_VERSION) + "+ab.1"}, {"features", {"gain", "ppm", "squelch", "mute", "windows", "spectrum", "audio", "rtl_agc", "hold"}}};
+                 client.out = hello.dump() + "\n";
+                 fds[1].revents = 0;
+             }
+diff --git a/src/input-common.h b/src/input-common.h
+index a6a0d50..b4ecf05 100644
+--- a/src/input-common.h
++++ b/src/input-common.h
+@@ -45,7 +45,7 @@ struct raw_stats_t {
+     uint32_t peak;         // largest |2 * byte - 255|
+ };
+ 
+-enum gain_modes { GAIN_MANUAL = 0, GAIN_TUNER_AGC, GAIN_RTL_AGC };
++enum gain_modes { GAIN_MANUAL = 0, GAIN_TUNER_AGC };
+ 
+ struct input_t {
+     unsigned char* buffer;
+@@ -71,6 +71,7 @@ struct input_t {
+     int (*set_correction)(input_t* const input, int ppm);
+     int (*list_gains)(input_t* const input, int* gains, int max);
+     gain_modes gain_mode;
++    bool rtl_agc;  // the RTL2832's digital AGC, independent of the tuner's gain
+     int gain;
+     int correction;
+     size_t control_error_count;
+diff --git a/src/input-rtlsdr.cpp b/src/input-rtlsdr.cpp
+index 855f277..316c841 100644
+--- a/src/input-rtlsdr.cpp
++++ b/src/input-rtlsdr.cpp
+@@ -211,7 +211,7 @@ static int rtlsdr_set_gain(input_t* const input, gain_modes mode, int gain) {
+         r = rtlsdr_set_tuner_gain_mode(rtl, mode == GAIN_TUNER_AGC ? 0 : 1);
+     }
+     if (r >= 0) {
+-        r = rtlsdr_set_agc_mode(rtl, mode == GAIN_RTL_AGC ? 1 : 0);
++        r = rtlsdr_set_agc_mode(rtl, input->rtl_agc ? 1 : 0);
+     }
+     pthread_mutex_unlock(&dev_data->tuner_lock);
+     return r < 0 ? -1 : applied;
+diff --git a/src/rtl_airband.cpp b/src/rtl_airband.cpp
+index c9699d1..84f86e3 100644
+--- a/src/rtl_airband.cpp
++++ b/src/rtl_airband.cpp
+@@ -166,12 +166,15 @@ void* window_thread(void* params) {
+             }
+         }
+         pthread_mutex_unlock(&control_state_lock);
++        pthread_mutex_lock(&control_state_lock);
++        const int held = dev->held_window - 1;
++        pthread_mutex_unlock(&control_state_lock);
+         idle = busy ? 0 : idle + poll_seconds;
+-        if (idle < dev->window_dwell) {
++        if (held >= 0 ? held == dev->active_window : idle < dev->window_dwell) {
+             continue;
+         }
+         idle = 0;
+-        const int next = (dev->active_window + 1) % dev->window_count;
++        const int next = held >= 0 ? held : (dev->active_window + 1) % dev->window_count;
+ 
+         // Stop processing before retuning, so nothing is demodulated from the wrong window.
+         pthread_mutex_lock(&control_state_lock);
+diff --git a/src/rtl_airband.h b/src/rtl_airband.h
+index 3de8bce..69293dc 100644
+--- a/src/rtl_airband.h
++++ b/src/rtl_airband.h
+@@ -328,6 +328,7 @@ struct device_t {
+     float* spectrum;  // summed bin power for the control socket, NULL without it
+     int spectrum_count;
+     int spectrum_skip;
++    int held_window;   // window to stay on plus one, 0 to cycle
+     bool carrier_agc;  // scale AM audio by the carrier instead of by the recent audio level
+ };
+ 

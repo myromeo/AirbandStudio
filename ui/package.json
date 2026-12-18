@@ -1,0 +1,29 @@
+{
+  "name": "airbandstudio-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "format": "prettier --write src e2e",
+    "format:check": "prettier --check src e2e",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@sveltejs/adapter-static": "3.0.11",
+    "@sveltejs/kit": "2.70.4",
+    "@sveltejs/vite-plugin-svelte": "6.2.4",
+    "@types/node": "24.19.5",
+    "prettier": "3.10.3",
+    "prettier-plugin-svelte": "3.5.2",
+    "svelte": "5.61.1",
+    "svelte-check": "4.8.1",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "dependencies": {
+    "uplot": "1.6.32"
+  }
+}
